@@ -409,3 +409,41 @@ new defaults. A running turn finishes before the setting changes. Turning it off
 for future requests; existing summaries remain. While it is off, a last-resort fallback still summarizes once
 if the context would no longer fit the model's window. See [configuration](config.md#optional-context-compaction) for
 JSON settings, per-model overrides, archives, token estimates and the information that summaries may lose.
+
+## Model Arena and Autopilot (Calm integration)
+
+These commands require the local Calm launcher, quota feed and Managed CLI. The fork alone does not ship Calm.
+
+### `fh --auto`
+
+Choose the signed-in subscription with the most eligible remaining quota above 5%. No automatic API fallback.
+The footer refreshes balances while you work. `/quotas` shows the full list. `?` means unavailable or ineligible.
+If a plan runs low, `/handoff claude` (or `codex`, `gemini`, `grok`) explicitly shares the history and continues
+on the new plan. This can consume the full input again: cross-provider prompt caches are not shared. No handoff
+is automatic. Codex is the only eligible subscription here for a session that already has image attachments.
+
+### `multi-build` = `fh --race` = `fh multi-build`
+
+Run from a clean Git project under `~/calm`, or supply `--repo PATH`. Each candidate is a separate managed chat
+and detached worktree on the same commit, not a filesystem sandbox. Use a task appropriate for all chosen providers.
+The standard three are Codex, Claude and Gemini. Grok is optional. Running multiple models spends multiple quotas.
+
+```sh
+multi-build --dry-run codex claude gemini "Implement the missing export button"
+fh --race codex claude gemini --test "pytest -q tests/test_export.py" "Implement the missing export button"
+multi-build --status
+multi-build --diff claude
+multi-build --reply codex
+multi-build --synthesize gemini
+multi-build --pick mix-gemini
+```
+
+`--test` is a single executable with arguments, not a shell command. Its working directory is each candidate's
+worktree. `--pick NAME` applies the saved patch **unstaged**, only when the source checkout is still clean and
+on the same commit. Review the test result and diff first. Nothing is merged automatically. `--synthesize NAME`
+starts another paid-in-quota run in a fresh worktree, with read access to the completed candidates' patches.
+
+Ctrl-C detaches. `multi-build --id ID --watch` reconnects. Without `--id`, actions use the most recent local race.
+Results and logs: `~/calm/state/freehand-races/ID`; worktrees: `~/calm/.ai-worktrees/PROJECT/race-ID-NAME`.
+Direct launches use Managed; background workers honor the automation slot limit. Avoid credentials in prompts,
+files and the test command. Local prompts and patches stay on disk so comparisons remain available later.

@@ -1281,6 +1281,9 @@ def subscription_args(args: argparse.Namespace) -> str | None:
 
 def main(argv: list[str] | None = None) -> int:
     raw = sys.argv[1:] if argv is None else list(argv)
+    if raw and raw[0] in ("--race", "multi-build", "race"):
+        from freehand.arena import cli as arena
+        return arena.main(raw[1:])
     if sys.platform == "win32" and not any(a in ("-h", "--help", "--version") for a in raw):
         print(
             "Freehand does not run natively on Windows yet (it requires POSIX bash).\n"
@@ -1304,6 +1307,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="resume a session by ID (prefix), or pick one from this directory")
     parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true",
                         help="with --resume or -c: go on in a copy of the session, leaving it as it was")
+    parser.epilog = (parser.epilog or "") + "\nModel Arena: freehand --race [codex claude gemini] 'task' (alias: multi-build)."
     parser.add_argument("--auto", action="store_true", help="pick an eligible subscription using ai-quotas")
     parser.add_argument("--model", dest="session_model", help="model for this session")
     parser.add_argument("--effort", dest="session_effort", choices=["none", "low", "medium", "high", "xhigh", "max"],

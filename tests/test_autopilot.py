@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import pytest
+from repl_driver import Driver, wait_until
 
 from freehand import autopilot as pilot
-from freehand import cli
+from freehand import cli, session
 
 DATA = {"codex": {"personal": 20, "shared": 98}, "claude": {"personal": 75},
         "gemini": {"main": 0}, "grok": {"personal": 1}}
@@ -53,3 +54,24 @@ def test_limit_offers_handoff_without_sharing_history(monkeypatch):
     assert "/handoff claude" in monitor.after("stopped_usage_limit", "Usage limit reached", "codex", False)
     assert "No API fallback" in monitor.after("error", "HTTP 429", "codex", True)
     assert not monitor.after("done", "ok", "codex", False)
+
+
+def test_handoff_is_opt_in_and_keeps_history(tmp_path, monkeypatch):
+    d = session.create(tmp_path, interactive=True, overrides={"auto_plan": True})
+    app = Driver(d, tmp_path)
+    calls = []
+    try:
+        app.app.agent.items = [{"role": "user", "content": "remember the blue label"}]
+        monkeypatch.setattr(app.app, "start_turn", calls.append)
+        app.send("/quotas\r")
+        wait_until(lambda: "Claude 75%" in app.out)
+        app.send("/handoff gemini\r")
+        wait_until(lambda: "No switch made" in app.out)
+        assert not calls
+        app.send("/handoff claude\r")
+        wait_until(lambda: bool(calls))
+        assert len(calls) == 1 and app.app.agent.provider.name == "claude"
+        assert "remember the blue label" in str(app.app.agent.items)
+        assert not session.load_settings().get("provider")
+    finally:
+        app.quit()
