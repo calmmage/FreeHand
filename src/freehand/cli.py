@@ -1304,6 +1304,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="resume a session by ID (prefix), or pick one from this directory")
     parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true",
                         help="with --resume or -c: go on in a copy of the session, leaving it as it was")
+    parser.add_argument("--auto", action="store_true", help="pick an eligible subscription using ai-quotas")
     parser.add_argument("--model", dest="session_model", help="model for this session")
     parser.add_argument("--effort", dest="session_effort", choices=["none", "low", "medium", "high", "xhigh", "max"],
                         help="reasoning effort for this session, among those the model takes (none: thinking off)")
@@ -1434,6 +1435,13 @@ def main(argv: list[str] | None = None) -> int:
     except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
         print(exc, file=sys.stderr)
         return 2
+    if args.auto:
+        from freehand import autopilot
+        try:
+            autopilot.prepare(args, Path.cwd())
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return 2
     args.codex = args.provider == "codex"
     if args.codex:
         if args.api_base or args.api_key_env:
@@ -1454,6 +1462,8 @@ def main(argv: list[str] | None = None) -> int:
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                     ("provider", args.provider), ("api_base", args.api_base),
                                     ("api_key_env", args.api_key_env)) if v}
+    if args.auto:
+        overrides["auto_plan"] = True
     if args.codex:
         overrides = {**session.plan_route("chatgpt", args.session_model or "", session.load_settings()), **overrides}
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):

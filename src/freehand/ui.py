@@ -43,6 +43,7 @@ from rich.text import Text
 
 from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
                       usercommands)
+from freehand import autopilot
 from freehand.runtime import auth, providers, subscriptions
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
@@ -69,6 +70,8 @@ COMMAND_GROUPS = [
     }),
     ("Model", {
         "/model": "switch the model",
+        "/quotas": "refresh subscription balances",
+        "/handoff": "share this conversation with another plan and continue: /handoff claude",
         "/effort": "reasoning effort, among those the model takes",
         "/usage": "this session's tokens and cost (and your ChatGPT plan's page)",
     }),
@@ -1351,6 +1354,7 @@ class Interactive:
         hooks.attach(self.agent, session_dir, self.cwd)
         self.resumed = bool(self.agent.start())
         self.fresh = not self.resumed or not self.agent.items
+        self.pilot = autopilot.Monitor(str(self.cwd), self.refresh) if self.agent.cfg.get("auto_plan") else None
         self.renderer.workdir = Path(self.agent.cfg.get("workdir") or self.cwd)
         self.renderer.server = urlparse_host(self.agent.cfg.get("api_base"))
         self.snaps = Snapshots(session_dir, Path(self.agent.cfg.get("workdir") or self.cwd))
@@ -1493,6 +1497,8 @@ class Interactive:
 
     def footer_parts(self) -> tuple[str, float | None, str]:
         head, tail = footer_parts(self.agent)
+        if self.pilot:
+            tail = self.pilot.footer()
         return head, self.context_level(), tail
 
     def interrupt(self) -> None:
@@ -2090,6 +2096,12 @@ class Interactive:
             if not getattr(self, "titling", False) and session.auto_titles():
                 self.titling = True                       # one try per session opened: a failed one is not repeated
                 threading.Thread(target=session.auto_title, args=(self.dir,), name="freehand-title", daemon=True).start()
+        if self.pilot:
+            self.pilot.scope += "\n" + asked[:2000]
+            current = "codex" if plan_signs(self.agent.cfg) else self.agent.provider.name
+            notice = self.pilot.after(status, summary, current, bool(self.images or export.stored_images(self.dir)))
+            if notice:
+                self.renderer.notice(notice, "warn")
         self.notify(elapsed, status)
         window = self.agent.cfg.get("context_window")
         if window and self.agent.meta["last_context_tokens"] >= 0.85 * window and status != "context_full":
@@ -2428,6 +2440,15 @@ class Interactive:
             self.undo()
         elif cmd == "/help":
             self.help()
+        elif cmd == "/quotas":
+            scope = self.pilot.scope if self.pilot else str(self.cwd)
+            done, data = self.wait("Refreshing quotas", lambda: autopilot.quotas(scope))
+            if done:
+                if self.pilot:
+                    self.pilot.data, self.pilot.updated = data, time.monotonic()
+                self.say(autopilot.line(data) + "  ·  ? unavailable")
+        elif cmd == "/handoff":
+            self.handoff(arg)
         elif cmd == "/model":
             if arg.partition("/")[0] in (*subscriptions.LABELS, "chatgpt"):
                 self.switch_plan(arg)
@@ -2647,6 +2668,21 @@ class Interactive:
         return {k: self.agent.cfg.get(k) for k in PERMISSION_KEYS if k in self.agent.cfg}
 
     # ---- signing in and out ---------------------------------------------------------------------------------------- #
+    def handoff(self, name: str) -> None:
+        if name not in autopilot.NAMES:
+            self.say("/handoff codex|claude|gemini|grok shares this history and continues on that plan.")
+            return
+        if name != "codex" and (self.images or export.stored_images(self.dir)):
+            self.say("Only Codex accepts image history here. No switch made.", "warn")
+            return
+        scope = self.pilot.scope if self.pilot else str(self.cwd)
+        done, data = self.wait("Checking remaining quota", lambda: autopilot.quotas(scope))
+        if not done or name not in autopilot.candidates(data):
+            self.say(f"{name} has no eligible balance above 5%. No switch made.", "warn")
+            return
+        if self.switch_plan("chatgpt" if name == "codex" else name, verify=name != "codex"):
+            self.start_turn("Continue from the last unfinished step using the existing conversation.")
+
     def switch_plan(self, choice: str, *, verify: bool = False) -> bool:
         name, _, model = choice.partition("/")
         try:
@@ -2666,6 +2702,8 @@ class Interactive:
         self.agent.meta["auth"] = None
         self.renderer.server = urlparse_host(route["api_base"])
         self.overrides = {**self.permissions(), "provider": route["provider"], "model": route["model"]}
+        if self.pilot:
+            self.overrides["auto_plan"] = True
         if name == "chatgpt":
             self.overrides.update(auth="chatgpt", api_base=route["api_base"], api_key_env=None)
         warm_models(dict(self.agent.cfg))
