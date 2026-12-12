@@ -159,3 +159,11 @@ def test_explicit_gemini_api_preset_keeps_the_key_path(monkeypatch):
     monkeypatch.setattr(cli, "login_key", lambda args, label, p, key: seen.append((args.service, key)) or 0)
     assert cli.main(["login", "gemini-api"]) == 0
     assert seen == [("gemini", "GEMINI_API_KEY")]
+
+
+def test_launcher_status_distinguishes_selected_and_saved_providers(capsys):
+    session.write_settings({"provider": "openai-responses"})
+    cli.main(["--provider", "anthropic", "status"])
+    text = capsys.readouterr().out
+    assert "Selected provider: anthropic" in text and "Saved default: openai-responses" in text
+    assert session.load_settings()["provider"] == "openai-responses"

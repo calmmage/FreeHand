@@ -394,7 +394,11 @@ def cmd_status(args: argparse.Namespace) -> int:
     for name, label in subscriptions.LABELS.items():
         if shutil.which(subscriptions.BIN[name]):
             print(f"{label}: {subscriptions.BIN[name]} installed (sign-in checked before each call).")
-    print(f"Provider of new sessions: {settings.get('provider') or providers.RESPONSES}"
+    selected = getattr(args, "provider", None)
+    if selected:
+        print(f"Selected provider: {selected}")
+    label = "Saved default" if selected else "Provider of new sessions"
+    print(f"{label}: {settings.get('provider') or providers.RESPONSES}"
           + (" (through the gateway in config.json)" if session.gateway() else ""))
     print(f"Credentials: {store.path}")
     return 0 if signed_in or found or copilot_ready else 1
