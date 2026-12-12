@@ -1097,6 +1097,8 @@ class Agent:
     # ---- model ------------------------------------------------------------------------------------------------------ #
     def credentials(self, force_refresh: bool = False) -> tuple[str | None, str]:
         """The secret for the next call and which credential it is: "chatgpt", "google", "api_key" or "none"."""
+        if self.provider.name in _providers.subscriptions.LABELS:
+            return None, self.provider.name
         if self.provider.name == _providers.COPILOT:
             return None, "copilot"
         mode = str(self.cfg.get("auth") or "auto")
@@ -1211,6 +1213,19 @@ class Agent:
         self.log(f"model call failed {waited}: {err}")
         return err
 
+    def sign_in_failure(self, host: str, detail: str, env: str | None, chatgpt: bool) -> str:
+        if self.provider.name in _providers.subscriptions.LABELS:
+            return detail
+        if self.provider.name == _providers.COPILOT:
+            return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
+        if not chatgpt and not env:
+            # nothing was sent to refuse: the provider's own key stays with the provider's own address
+            return (f"{host} asked for an API key and none was sent (HTTP 401): {detail} Name the variable that "
+                    'holds the key for this address with --api-key-env (or "api_key_env" in config.json).')
+        fix = (f"Run {self.login_hint} to sign in again." if chatgpt else
+               f"Check the key in ${env}, or save a new one with {self.login_hint}.")
+        return f"{host} did not accept the {'ChatGPT sign-in' if chatgpt else 'API key'} (HTTP 401): {detail} {fix}"
+
     def failure_text(self, exc: ModelError) -> str:
         """A failed model call in words the person can act on: who answered, what it means, the service's own
         message, and what to do; the raw body stays in the call trace."""
@@ -1225,16 +1240,8 @@ class Agent:
         status = exc.status
         if status == 0:
             return f"No answer from {host}{retried}: {detail}"
-        if status == 401 and self.provider.name == _providers.COPILOT:
-            return "GitHub Copilot sign-in was not accepted. Run `freehand login copilot` to sign in again."
-        if status == 401:
-            if not chatgpt and not env:
-                # nothing was sent to refuse: the provider's own key stays with the provider's own address
-                return (f"{host} asked for an API key and none was sent (HTTP 401): {detail} Name the variable that "
-                        'holds the key for this address with --api-key-env (or "api_key_env" in config.json).')
-            fix = (f"Run {self.login_hint} to sign in again." if chatgpt else
-                   f"Check the key in ${env}, or save a new one with {self.login_hint}.")
-            return f"{host} did not accept the {'ChatGPT sign-in' if chatgpt else 'API key'} (HTTP 401): {detail} {fix}"
+        if status == 401 or self.provider.name in _providers.subscriptions.LABELS:
+            return self.sign_in_failure(host, detail, env, chatgpt)
         if status == 402 or exc.code == "insufficient_quota":
             return f"{host} says the account has no credit or quota left (HTTP {status}): {detail}"
         if status == 403:
@@ -1366,6 +1373,8 @@ class Agent:
         priced = str(self.cfg.get("model"))
         pr = self.cfg.get("pricing_per_token") or PRICING.get(base_model(priced)) or cached_pricing(priced)
         m = self.meta
+        if self.provider.name in _providers.subscriptions.LABELS:
+            pr = None  # A list-price estimate is not a subscription charge.
         reported_cost = u.get("cost_usd")
         if pr:
             rate = pr["long"] if pr.get("long") and inp > int(pr.get("long_above") or LONG_CONTEXT_ABOVE) else pr

@@ -43,7 +43,7 @@ from rich.text import Text
 
 from freehand import (__version__, brand, cli, connections, export, hooks, inputs, meter, session, style, tui,
                       usercommands)
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, providers, subscriptions
 from freehand.runtime.agent import Agent, Cancelled, SessionBusy, image_mime, image_part, plan_signs
 from freehand.snapshots import SnapshotConflict, SnapshotError, Snapshots
 from freehand.terminal_theme import TerminalTheme
@@ -73,7 +73,7 @@ COMMAND_GROUPS = [
         "/usage": "this session's tokens and cost (and your ChatGPT plan's page)",
     }),
     ("Setup", {
-        "/login": "sign in with ChatGPT, or save an OpenAI or Anthropic API key",
+        "/login": "use a ChatGPT, Gemini, Grok or Claude plan, or save an API key",
         "/logout": "remove the ChatGPT sign-in or a saved API key",
         "/mcp": "your MCP servers and their tools",
         "/skills": "the skills a new session here is told about",
@@ -226,7 +226,7 @@ def key_text(env: str) -> str:
         env and providers.api_key(env) else ""
 
 
-PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot")      # subscriptions: paid by the month, not by the token
+PLAN_SERVICES = ("ChatGPT plan", "GitHub Copilot", *subscriptions.LABELS.values())
 
 
 def service_text(cfg: dict[str, Any], kind: str = "") -> str:
@@ -238,6 +238,8 @@ def service_text(cfg: dict[str, Any], kind: str = "") -> str:
         own = str(getattr(providers.get(provider), "api_base", "") or "").rstrip("/")
     except Exception:  # noqa: BLE001  a provider this version does not know
         own = ""
+    if provider in subscriptions.LABELS:
+        return subscriptions.LABELS[provider]
     if provider == providers.COPILOT:
         return "GitHub Copilot"
     if base and own and base != own:
@@ -269,6 +271,8 @@ def plan_text(agent: Agent) -> str:
     via = f" via {urlparse_host(base)}" if base and own and base != own else ""
     # The provider's own key is not sent to another address, so "set OPENAI_API_KEY" would not help there.
     unnamed = f"no API key{via}: {NAME_A_KEY}" if via and not env else ""
+    if provider in subscriptions.LABELS:
+        return f"Using {subscriptions.LABELS[provider]} · {subscriptions.BIN[provider]} CLI"
     if provider == "anthropic":
         key = key_text(env)
         return (f"Anthropic API{via} · {key}" if key else f"Anthropic API · {unnamed}" if unnamed
@@ -1610,6 +1614,9 @@ class Interactive:
         room = c.width - (brand.WIDTH + 5 if drawn else 2) - 1
         parts = [str(cfg.get("model")), str(cfg.get("reasoning_effort"))]
         extra = ([provider] if provider != "openai-responses" else []) + [plan]
+        if provider in subscriptions.LABELS:
+            parts = [parts[0], subscriptions.LABELS[provider]]
+            extra = [] if provider == "gemini" else [str(cfg.get("reasoning_effort"))]
         while extra and tui.get_cwidth(" · ".join(parts + extra)) > room:
             extra.pop()
         about = Text(" · ".join(parts + extra), style="dim")
@@ -1661,8 +1668,8 @@ class Interactive:
     def refresh_models_later(self) -> None:
         def work() -> None:
             try:
-                if session.models_stale() and auth.Store().has_login():
-                    session.refresh_models(auth.Store().access_token(), self.agent.cfg["api_base"])
+                if plan_signs(self.agent.cfg) and session.models_stale() and auth.Store().has_login():
+                    session.refresh_models(auth.Store().access_token(), providers.Responses.api_base)
                     window = session.context_window(str(self.agent.cfg["model"]))
                     if window and window != self.agent.cfg.get("context_window"):
                         self.set_session_config("context_window", window)
@@ -1678,7 +1685,7 @@ class Interactive:
         self.banner()
         self.refresh_models_later()
         if connections.saved_models(self.agent.cfg) is None:
-            warm_models(self.agent.cfg)              # /model and Alt-P then open at once
+            warm_models(dict(self.agent.cfg))        # /model and Alt-P then open at once
         self.prompt = self.make_prompt()
         self.pt_input, self.pt_output = self.prompt.app.input, self.prompt.app.output
         self.terminal_theme = TerminalTheme(self.pt_input, self.pt_output, self.terminal_appearance)
@@ -1830,6 +1837,11 @@ class Interactive:
                 self.say("Your message is back in the input: Enter sends it.", "dim")
             return None
         model_text, images, labels, problems = self.compose(model_text or text)
+        if images and self.agent.provider.name in subscriptions.LABELS:
+            self.renderer.notice("This plan CLI accepts text only. Switch to ChatGPT or the Anthropic API "
+                                 "to send images. Your draft is back in the input.", "warn")
+            self.prefill = text
+            return None
         with self.queue_lock:
             if self.busy:
                 parts = [image_part(raw) for _, raw in images]
@@ -2372,6 +2384,8 @@ class Interactive:
         from freehand.runtime import copilot
         if copilot.ready():
             found.append("GitHub Copilot (official runtime)")
+        if self.agent.cfg.get("provider") in subscriptions.LABELS:
+            found.append(subscriptions.BIN[self.agent.provider.name] + " CLI sign-in (checked on use)")
         saved = store.api_keys()
         for name in sorted({v[2] for v in cli.KEY_SERVICES.values()} | set(saved)):
             used = " (in use)" if name == env and not chatgpt else ""
@@ -2415,22 +2429,34 @@ class Interactive:
         elif cmd == "/help":
             self.help()
         elif cmd == "/model":
+            if arg.partition("/")[0] in (*subscriptions.LABELS, "chatgpt"):
+                self.switch_plan(arg)
+                return None
             if not arg:
                 models = self.models()
                 current = str(self.agent.cfg["model"])
+                plans = {k: v for k, v in subscriptions.LABELS.items() if k != self.agent.cfg.get("provider")}
+                if not plan_signs(self.agent.cfg) and auth.Store().has_login():
+                    plans["chatgpt"] = "ChatGPT plan"
                 if models:
                     rows = [(m, "current" if m == current else "") for m in models]
+                    rows.extend((label, "Switch plan · this session") for label in plans.values())
                     pick = self.select("Model", rows, initial=models.index(current) if current in models else 0,
-                                       subtitle="Used for this session and new ones · type a name the list "
-                                                "does not have to use it",
+                                       subtitle="Pick a model or switch plans · type to filter",
                                        typed=("Use “{}”", "a name the service did not list"))
+                    if isinstance(pick, int) and pick >= len(models):
+                        self.switch_plan(list(plans)[pick - len(models)])
+                        return None
+                    if isinstance(pick, str) and pick.partition("/")[0] in (*subscriptions.LABELS, "chatgpt"):
+                        self.switch_plan(pick)
+                        return None
                     # a typed name was asked for as it is: not asked about again
                     arg = pick if isinstance(pick, str) else models[pick] if pick is not None else ""
                     if isinstance(pick, str):
                         self.model_cache.setdefault(
                             (self.agent.cfg.get("provider"), self.agent.cfg.get("api_base")), []).append(pick)
                 else:
-                    self.say("/model NAME switches to another model.", "dim")
+                    self.say("/model NAME switches models · /model gemini, grok or claude for a plan.", "dim")
             elif arg != self.agent.cfg.get("model"):
                 # a typo was taken as is, saved as the default for new sessions, and the next call failed
                 known = self.models()
@@ -2442,6 +2468,11 @@ class Interactive:
                                        subtitle="Did you mean one of these?" if close else "")
                     arg = (close[pick] if pick is not None and pick < len(close)
                            else arg if pick == len(close) else "")
+            if arg and self.agent.cfg.get("provider") in subscriptions.LABELS:
+                issue = subscriptions.problem({**self.agent.cfg, "model": arg})
+                if issue:
+                    self.say(issue, "err")
+                    return None
             gw = self.agent.cfg.get("gateway")
             route = session.gateway_route(arg, gw) if arg and gw else None
             if route and route["provider"] != self.agent.provider.name:
@@ -2597,7 +2628,10 @@ class Interactive:
             if m.get("auth") == "chatgpt":           # the plan's limits are ChatGPT's to show
                 self.say(f"Your ChatGPT plan's usage: {auth.USAGE_URL}", "dim")
         elif cmd == "/login":
-            self.login()
+            if arg in subscriptions.LABELS:
+                self.switch_plan(arg, verify=True)
+            else:
+                self.login()
         elif cmd == "/logout":
             self.logout()
         elif cmd == "/mcp":
@@ -2613,6 +2647,32 @@ class Interactive:
         return {k: self.agent.cfg.get(k) for k in PERMISSION_KEYS if k in self.agent.cfg}
 
     # ---- signing in and out ---------------------------------------------------------------------------------------- #
+    def switch_plan(self, choice: str, *, verify: bool = False) -> bool:
+        name, _, model = choice.partition("/")
+        try:
+            route = session.plan_route(name, model, self.agent.cfg)
+            if verify:
+                done, account = self.wait(f"Checking {subscriptions.LABELS[name]}", lambda: subscriptions.verify(name))
+                if not done:
+                    return False
+                self.say(f"Signed in via {account}. No API key saved.", "dim")
+            path = self.dir / "config.json"
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.agent.switch_api(**route)
+            session._atomic_write_json(path, {**saved, **route})
+        except (subscriptions.PlanError, ValueError) as exc:
+            self.say(str(exc), "err")
+            return False
+        self.agent.meta["auth"] = None
+        self.renderer.server = urlparse_host(route["api_base"])
+        self.overrides = {**self.permissions(), "provider": route["provider"], "model": route["model"]}
+        if name == "chatgpt":
+            self.overrides.update(auth="chatgpt", api_base=route["api_base"], api_key_env=None)
+        warm_models(dict(self.agent.cfg))
+        self.refresh_banner()
+        self.say(f"{plan_text(self.agent)} · {route['model']} · /model to change")
+        return True
+
     def login(self) -> bool:
         """The ways to give Freehand something to sign its requests with, as a list to pick from. Returns whether
         this session has it afterwards."""
@@ -2620,11 +2680,16 @@ class Interactive:
         rows = [("Continue with ChatGPT", "your Plus or Pro plan; opens the browser"),
                 ("Paste an OpenAI API key", "kept in auth.json, never shown"),
                 ("Paste an Anthropic API key", "for Claude models; kept the same way"),
-                ("Another service: OpenRouter, DeepSeek, Gemini…", "paste its API key; or a gateway or local server"),
+                ("Other API keys: OpenRouter, DeepSeek, Gemini…", "paste its API key; or a gateway or local server"),
                 ("Continue with GitHub Copilot", "your Copilot subscription; requires the optional official SDK")]
+        first_plan = len(rows)
+        rows.extend(("Use " + label, f"{subscriptions.BIN[name]} CLI · subscription, no API key")
+                    for name, label in subscriptions.LABELS.items())
         pick = self.select("Set up Freehand" if missing else "Sign in", rows, filterable=False,
                            subtitle=("Nothing to sign requests with yet. " if missing else "")
                            + "Pick how the model is reached; /login brings this list back.")
+        if pick is not None and pick >= first_plan:
+            return self.switch_plan(list(subscriptions.LABELS)[pick - first_plan], verify=True)
         if pick == 3:
             other = [k for k in (*cli.KEY_SERVICES, *cli.GOOGLE_SERVICES) if k not in ("openai", "anthropic")]
             rows = [((cli.KEY_SERVICES.get(k) or cli.GOOGLE_SERVICES[k])[0],
@@ -3045,6 +3110,17 @@ class Interactive:
         saved = connections.saved_models(self.agent.cfg)
         if saved is not None:
             return list(saved)
+        if plan_signs(self.agent.cfg) and models_key(self.agent.cfg) not in _models_seen and WARM:
+            warm_models(dict(self.agent.cfg))
+            cached = session.models_cache().get("models", {})
+            return list(dict.fromkeys([self.agent.cfg["model"], *(m for m, entry in cached.items()
+                if m.startswith("gpt-") and entry.get("visibility") == "list")]))
+        if self.agent.cfg.get("provider") in subscriptions.LABELS:
+            cfg = dict(self.agent.cfg)
+            warm_models(cfg)
+            name = cfg["provider"]
+            initial = list(subscriptions.CLAUDE_MODELS) if name == "claude" else [cfg["model"]]
+            return list(_models_seen.get(models_key(cfg), (0, initial))[1])
         key = (self.agent.cfg.get("provider"), self.agent.cfg.get("api_base"))
         if self.model_cache.get(key):
             return self.model_cache[key]
@@ -3165,6 +3241,8 @@ def warm_models(cfg: dict[str, Any]) -> None:
 
 def _fetch_models(cfg: dict[str, Any]) -> list[str]:
     provider = str(cfg.get("provider") or "openai-responses")
+    if provider in subscriptions.LABELS:
+        return subscriptions.models(provider)
     if provider == providers.COPILOT:
         from freehand.runtime import copilot
         result = copilot.invoke("models")

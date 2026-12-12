@@ -42,7 +42,36 @@ list back at any time.
 | Anthropic Messages | `--provider anthropic` | `freehand login anthropic` or `ANTHROPIC_API_KEY` |
 | OpenAI-compatible Chat Completions | `--provider openai-chat --api-base <url> --api-key-env <VAR>` | the variable you name, or `freehand login --key-env <VAR>` |
 
-Claude subscriptions cannot be used; Claude models need an API key.
+### Personal subscription CLIs (local fork)
+
+| In Freehand | Start from the shell | Sign in outside Freehand if needed |
+|---|---|---|
+| `/model gemini` | `freehand --provider gemini` | `agy login` (Google Antigravity) |
+| `/model grok` | `freehand --provider grok` | `grok login` (grok.com) |
+| `/model claude` | `freehand --provider claude` | `claude auth login` (Claude subscription) |
+
+`/login` verifies and selects a CLI sign-in. `/model` lists alternatives; `/model claude/sonnet` picks a model
+in one step. `/model chatgpt` returns to the ChatGPT plan. The next request includes the converted conversation,
+including previous tool outputs, so start a fresh session instead if you don't want to share that history.
+A switch applies to this session and `/new` in the same process, not your saved default.
+
+Replace `gemini` with `grok` or `claude` in these commands:
+
+- `freehand login gemini` verifies the existing CLI sign-in. Add `--default` to change the saved default.
+- `freehand models --provider gemini` lists model IDs. `freehand check gemini` runs a live two-turn tool check.
+- `freehand logout gemini` leaves the CLI's sign-in alone. Manage it with the vendor's CLI.
+
+**No API fallback.** This fork's old Gemini key preset is now `gemini-api` for login, check and logout.
+`anthropic`, `xai` and `gemini-api` are separate API routes. The plan routes reject API options, pass no ambient
+keys to inference, and check sign-in before sending. Gemini also checks both quota windows. Provider-controlled
+paid overages or extra credits are separate: turn those off in your account if you want a hard spending cap.
+Grok reports a grok.com sign-in, not a paid tier. Google reports OAuth and quota, not a tier name.
+
+Each turn uses the unmodified CLI's print mode, launched from `~/calm` when present, with the Freehand transcript on stdin.
+Native CLIs may load local instructions and keep their own history. Freehand processes structured replies,
+executes bash in the session workspace and records results. Replies arrive a turn at a time, not token by token.
+Text and tools only; start a fresh text session if the history contains images. No credential export or proxy.
+
 
 Choose a frontier model, such as GPT-6-astra, Claude Opus 5.5 or Gemini 4 Carbon. Freehand leaves the decisions to the
 model; with lower-tier models (GPT-6 Sol, Claude Sonnet 5.5, DeepSeek V4.1 Flash) the paper found each model's
@@ -105,7 +134,7 @@ sharing.
 | `/status`, `/usage` | model, credentials, context, token use, MCP servers and skills |
 | `/new` (or `/clear`), `/rename` | start a fresh session (in the same folder, as trusted as this one), name this one |
 | `/mcp` | your MCP servers; pick one to list its tools (`/mcp NAME`) |
-| `/login` | continue with ChatGPT or paste an API key (typed unseen) |
+| `/login` | choose a plan (ChatGPT, Gemini, Grok, Claude or Copilot) or paste an API key (typed unseen) |
 | `/logout` | remove the ChatGPT sign-in or a saved key; asks which when there are several |
 | `/help`, `/quit` (or `/exit`) | commands by group and the keys; leave |
 

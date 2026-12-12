@@ -15,7 +15,7 @@ from typing import Any
 
 from freehand import __version__
 from freehand.runtime import agent as runtime
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, providers, subscriptions
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DIST = "freehand-ai"                 # the distribution name; the command and the package are called freehand
@@ -119,6 +119,7 @@ def save_key(label: str, provider: str | None, name: str, key: str, default: boo
     extra = session.service_settings(service or "", places, model)
     settings = session.load_settings()
     current = settings.get("provider") or providers.RESPONSES
+    others = others or current in subscriptions.LABELS
     same_service = current == provider and all(settings.get(k) == v for k, v in extra.items() if k != "model")
     if default or (not same_service and not others):                # the only credential there is: use it
         dropped = session.set_default_provider(provider, extra)
@@ -203,7 +204,8 @@ def login_key(args: argparse.Namespace, label: str, provider: str | None, name: 
         flags = f"--provider {provider}" + (
             f" --api-base {extra['api_base']} --api-key-env {name}" if extra.get("api_base") else "") + (
             f" --model {extra['model']}" if preset.get("deployment") else "")
-        print(f"Use it with `freehand {flags}`, or make it the default: `freehand login {args.service} --default`.")
+        service = "gemini-api" if args.service == "gemini" else args.service
+        print(f"Use it with `freehand {flags}`, or make it the default: `freehand login {service} --default`.")
     return 0
 
 
@@ -262,7 +264,35 @@ def login_copilot(args: argparse.Namespace) -> int:
     return 0
 
 
+# Never let a plan shortcut fall through to the similarly named Gemini API key.
+SERVICE_NAMES = [*subscriptions.LABELS, "gemini-api", *(key for key in KEY_SERVICES if key != "gemini")]
+
+
+def login_subscription(args: argparse.Namespace) -> int:
+    if args.key_env:
+        print("Subscription sign-in does not accept an API key.", file=sys.stderr)
+        return 2
+    name = args.service
+    try:
+        signed_in = subscriptions.verify(name)
+    except subscriptions.PlanError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    print(f"{subscriptions.LABELS[name]} via {signed_in} · no API key or credentials saved in Freehand.")
+    if args.default:
+        from freehand import session
+        session.set_default_provider(name)
+        print(f"New sessions use {subscriptions.LABELS[name]}.")
+    else:
+        print(f"Use `freehand --provider {name}` or add --default for new sessions.")
+    return 0
+
+
 def cmd_login(args: argparse.Namespace) -> int:
+    if args.service in subscriptions.LABELS:
+        return login_subscription(args)
+    if args.service == "gemini-api":
+        args.service = "gemini"
     if args.service == "copilot" and not args.key_env:
         return login_copilot(args)
     if args.service in GOOGLE_SERVICES and not args.key_env:
@@ -297,6 +327,11 @@ def cmd_login(args: argparse.Namespace) -> int:
 
 
 def cmd_logout(args: argparse.Namespace) -> int:
+    if args.service in subscriptions.LABELS:
+        print(f"{subscriptions.BIN[args.service]} owns this sign-in. Nothing to remove in Freehand.")
+        return 0
+    if args.service == "gemini-api":
+        args.service = "gemini"
     if args.service == "copilot" and not args.key_env:
         from freehand.runtime import copilot
         try:
@@ -356,6 +391,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     if copilot_ready:
         print("GitHub Copilot: configured (official runtime verifies credentials when used).")
     settings = session.load_settings()
+    for name, label in subscriptions.LABELS.items():
+        if shutil.which(subscriptions.BIN[name]):
+            print(f"{label}: {subscriptions.BIN[name]} installed (sign-in checked before each call).")
     print(f"Provider of new sessions: {settings.get('provider') or providers.RESPONSES}"
           + (" (through the gateway in config.json)" if session.gateway() else ""))
     print(f"Credentials: {store.path}")
@@ -378,6 +416,13 @@ def cmd_models(args: argparse.Namespace) -> int:
         return 0
     settings, gw = session.load_settings(), None if args.provider else session.gateway()
     name = args.provider or settings.get("provider") or providers.RESPONSES
+    if name in subscriptions.LABELS:
+        try:
+            print(*subscriptions.models(name), sep="\n")
+        except subscriptions.PlanError as exc:
+            print(exc, file=sys.stderr)
+            return 1
+        return 0
     if name == providers.COPILOT:
         from freehand.runtime import copilot
         try:
@@ -445,6 +490,13 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(f"  {'✓' if passed else '✗'} {text}")
 
     service = getattr(args, "service", None) or ""
+    if service in subscriptions.LABELS:
+        if getattr(args, "provider", None) not in (None, service):
+            print("Conflicting subscription and --provider.", file=sys.stderr)
+            return 2
+        args.provider, service = service, ""
+    elif service == "gemini-api":
+        service = "gemini"
     try:
         preset = {**(sess.SERVICES.get(service) or {}), **sess.service_settings(service)}
     except ValueError as exc:                               # an Azure resource: only the person can name it
@@ -494,7 +546,9 @@ def cmd_check(args: argparse.Namespace) -> int:
         print(f"Freehand {__version__} check: {prov_name} at {base}")
         slugs = []
         try:
-            if prov_name == providers.COPILOT:
+            if prov_name in subscriptions.LABELS:
+                listed = [{"slug": m} for m in subscriptions.models(prov_name)]
+            elif prov_name == providers.COPILOT:
                 from freehand.runtime import copilot
                 result = copilot.invoke("models")
                 copilot.remember(result["status"])
@@ -567,6 +621,17 @@ def ask_trust(cwd: Path) -> bool | None:
     return pick == 0
 
 
+def wrong_plan(path: Path, overrides: dict[str, Any]) -> bool:
+    requested = overrides.get("provider")
+    if requested not in subscriptions.LABELS:
+        return False
+    if json.loads((path / "config.json").read_text(encoding="utf-8")).get("provider") == requested:
+        return False
+    print(f"This session uses a different provider. Resume interactively and switch with /model {requested} "
+          "before sending a message.", file=sys.stderr)
+    return True
+
+
 def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = False, *, cont: bool = False,
               resume: str | None = None) -> int:
     """Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the
@@ -594,6 +659,8 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     console = Console(stderr=True, highlight=False)
     json_out = sys.stdout if as_json else None
     if d is not None:
+        if wrong_plan(d, overrides):
+            return 2
         bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
         if bound:                                    # a session keeps the API it was started with
             flags = ", ".join("--" + k.replace("_", "-") for k in bound)
@@ -692,6 +759,8 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
     from freehand import session, ui
     d = pick_session(cwd, args.resume or None, args.cont) if (args.cont or args.resume is not None) else None
     resumed = d is not None
+    if resumed and wrong_plan(d, overrides):
+        return 2
     if d is not None and getattr(args, "fork", False):   # --fork: go on in a copy; the session picked stays as it was
         before = d.name
         d = session.fork(d)
@@ -1191,6 +1260,18 @@ def cmd_update(args: argparse.Namespace) -> int:
     return subprocess.call(cmd)
 
 
+def subscription_args(args: argparse.Namespace) -> str | None:
+    if args.provider not in subscriptions.LABELS:
+        return None
+    if args.api_base or args.api_key_env:
+        return "Subscription providers do not accept API keys or endpoints."
+    if args.command in ("login", "logout"):
+        if args.service not in ("chatgpt", args.provider):
+            return "Conflicting subscription and sign-in service."
+        args.service = args.provider
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     raw = sys.argv[1:] if argv is None else list(argv)
     if sys.platform == "win32" and not any(a in ("-h", "--help", "--version") for a in raw):
@@ -1222,16 +1303,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--provider", choices=list(providers.PROVIDERS),
                         help="the model API: OpenAI Responses (default; ChatGPT sign-in or OPENAI_API_KEY), Anthropic "
                              "(ANTHROPIC_API_KEY), Copilot (official SDK), or OpenAI-compatible Chat Completions "
-                             "(--api-base)")
+                             "(--api-base), or gemini, grok, claude (official subscription CLIs, no API keys)")
     parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
     sub = parser.add_subparsers(dest="command")
     p = sub.add_parser("login", help="Continue with ChatGPT (your ChatGPT plan), or save an API key: "
-                                     "`login openai`, `login anthropic`, or sign in with `login copilot`")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES,
+                                     "`login openai`, `login anthropic`, or use copilot, gemini, grok or claude")
+    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *SERVICE_NAMES,
                                                                      *GOOGLE_SERVICES],
                    help="chatgpt (the default) signs in through the browser; openai and anthropic ask for an API key; "
-                        "vertex and vertex-claude use the Google Cloud sign-in")
+                        "gemini, grok and claude use official CLI sign-ins; gemini-api is the API key")
     p.add_argument("--key-env", metavar="NAME", help="save a key under this variable's name instead, for a gateway "
                    'or another service that config.json names with "api_key_env"')
     p.add_argument("--default", action="store_true", help="make this the provider of new sessions")
@@ -1246,12 +1327,12 @@ def main(argv: list[str] | None = None) -> int:
                    "GitHub sign-in is kept in a file under Freehand's home instead of the system keychain")
     p.set_defaults(func=cmd_login)
     p = sub.add_parser("logout", help="revoke and remove the ChatGPT sign-in, or remove a saved API key")
-    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *KEY_SERVICES])
+    p.add_argument("service", nargs="?", default="chatgpt", choices=["chatgpt", "copilot", *SERVICE_NAMES])
     p.add_argument("--key-env", metavar="NAME", help="remove the key saved under this variable's name")
     p.set_defaults(func=cmd_logout)
     sub.add_parser("status", help="show the sign-in and which API keys are there").set_defaults(func=cmd_status)
     p = sub.add_parser("models", help="list the models you can use, or sync pricing/context windows")
-    p.add_argument("--provider", choices=list(providers.PROVIDERS),
+    p.add_argument("--provider", default=argparse.SUPPRESS, choices=list(providers.PROVIDERS),
                    help="default: the provider of new sessions")
     p.add_argument("--sync", action="store_true",
                    help="refresh models.json context windows and pricing from the model catalog (models.dev)")
@@ -1326,7 +1407,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("update", help="upgrade Freehand with the tool that installed it (uv, pipx or pip)").set_defaults(
         func=cmd_update)
     p = sub.add_parser("check", help="live check of a provider or sign-in with a tiny agent run")
-    p.add_argument("service", nargs="?", choices=[*KEY_SERVICES], help="service preset (e.g. gemini, deepseek)")
+    p.add_argument("service", nargs="?", choices=SERVICE_NAMES, help="service preset (e.g. gemini, deepseek)")
     p.add_argument("--provider", default=argparse.SUPPRESS, choices=list(providers.PROVIDERS))
     p.add_argument("--api-base", default=argparse.SUPPRESS, help="API base URL")
     p.add_argument("--api-key-env", default=argparse.SUPPRESS, help="environment variable holding the API key")
@@ -1345,6 +1426,9 @@ def main(argv: list[str] | None = None) -> int:
             session.read_settings()
     except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
         print(exc, file=sys.stderr)
+        return 2
+    if issue := subscription_args(args):
+        print(issue, file=sys.stderr)
         return 2
     if args.command:
         return int(args.func(args))

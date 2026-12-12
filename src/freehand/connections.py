@@ -11,7 +11,7 @@ import uuid
 import urllib.error
 
 from freehand import session
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, providers, subscriptions
 from freehand.workbench import WorkbenchError, endpoint, require, validate_advanced
 
 
@@ -20,6 +20,8 @@ def config_of(settings: dict) -> dict:
 
 
 def label(config: dict) -> str:
+    if config.get("provider") in subscriptions.LABELS:
+        return subscriptions.LABELS[config["provider"]]
     if config.get("provider") == providers.COPILOT:
         return "GitHub Copilot"
     if config.get("gateway"):
@@ -91,6 +93,8 @@ def switch_provider(settings: dict, name: str, extra: dict) -> tuple[dict, list[
 
 def credential(config: dict) -> dict:
     prov = providers.get(config.get("provider") or providers.RESPONSES)
+    if prov.name in subscriptions.LABELS:
+        return {"source": "CLI", "variable": "", "ready": not subscriptions.problem(config), "saved": False}
     if prov.name == providers.COPILOT:
         from freehand.runtime import copilot
         return {"source": "sign-in" if copilot.ready() else "", "variable": "COPILOT_GITHUB_TOKEN",

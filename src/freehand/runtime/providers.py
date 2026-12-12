@@ -41,9 +41,11 @@ from typing import Any, Callable, Iterator
 
 try:                                   # imported as freehand.runtime.providers
     from . import auth as _auth
+    from . import subscriptions
     from .calltrace import mark_cache_points
 except ImportError:                    # run as a script (container mode)
     import auth as _auth  # noqa: E402
+    import subscriptions
     from calltrace import mark_cache_points  # noqa: E402
 
 COPILOT = "copilot"
@@ -1677,11 +1679,32 @@ class Copilot(Chat):
             agent._resp = None
 
 
-PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic, COPILOT: Copilot}
+class Subscription(Chat):
+    """Chat-shaped history; the CLI owns sign-in and Freehand executes the structured tool calls."""
+
+    api_key_env = None
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.api_base = "cli://" + subscriptions.BIN[name]
+
+    def send(self, agent: Any, token: str | None, kind: str) -> dict[str, Any]:
+        if token or kind != self.name or agent.cfg.get("provider") != self.name:
+            raise HTTPStatusError(400, "Subscription provider mismatch; no request sent.")
+        try:
+            return subscriptions.send(agent, response_timeout(agent))
+        except subscriptions.PlanError as exc:
+            agent._check_cancel()
+            raise HTTPStatusError(400, str(exc)) from None
+
+
+PROVIDERS = {RESPONSES: Responses, CHAT: Chat, ANTHROPIC: Anthropic, COPILOT: Copilot,
+             **{name: (lambda name=name: Subscription(name)) for name in subscriptions.LABELS}}
 
 
 # ---- switching APIs mid-session (/model across Responses, Anthropic Messages and Chat Completions) ----------------- #
-FORMAT_NAMES = {RESPONSES: "OpenAI Responses", ANTHROPIC: "Anthropic Messages", CHAT: "Chat Completions"}
+FORMAT_NAMES = {RESPONSES: "OpenAI Responses", ANTHROPIC: "Anthropic Messages", CHAT: "Chat Completions",
+                **dict.fromkeys(subscriptions.LABELS, "Chat Completions")}
 _OTHER_URL_IMAGE = "[harness] an image that was not inline data was left out when the transcript changed format"
 _ANTHROPIC_TOOL_ID = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
@@ -1884,6 +1907,8 @@ def chat_to_responses(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def convert(items: list[dict[str, Any]], src: str, dst: str) -> list[dict[str, Any]] | None:
     """*items* in the transcript format of *dst*, or None when *src* or *dst* is unknown."""
+    src = CHAT if src in subscriptions.LABELS else src
+    dst = CHAT if dst in subscriptions.LABELS else dst
     if src == dst and src in PROVIDERS:
         return items
     to_resp = {RESPONSES: lambda x: x, ANTHROPIC: to_responses,

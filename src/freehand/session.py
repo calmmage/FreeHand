@@ -22,13 +22,13 @@ except ImportError:
     fcntl = None  # type: ignore[assignment]
 
 from freehand import modelmetadata
-from freehand.runtime import auth, providers
+from freehand.runtime import auth, providers, subscriptions
 from freehand.runtime.agent import DEFAULT_CONFIG, base_model
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
 DEFAULT_MODELS = {providers.RESPONSES: DEFAULT_MODEL, providers.ANTHROPIC: "claude-opus-5-5", providers.CHAT: None,
-                  providers.COPILOT: "auto"}
+                  providers.COPILOT: "auto", **subscriptions.DEFAULTS}
 DEFAULT_CATALOG_URL = "https://models.dev/api.json"
 TRASHED_AT = ".trashed-at"
 # Appended to the system prompt in web and desktop sessions only, the interfaces that render Markdown images; the
@@ -255,6 +255,8 @@ def sync_connection(data: dict[str, Any]) -> None:
 def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]:
     """The reasoning efforts to offer for *model* (default: the config's) at the config's service: those the service
     publishes, [] when it cannot be set, and every level but "none" when nothing is known (a gateway, say)."""
+    if config.get("provider") in subscriptions.LABELS:
+        return list(subscriptions.EFFORTS[config["provider"]])
     name = str(model if model is not None else config.get("model") or "")
     cached = modelmetadata.clean_efforts(models_cache().get("efforts"))
     found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
@@ -388,6 +390,8 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
     has, and for any service but the two public ones: a gateway or a local server may need no key at all."""
     name = str(cfg.get("provider") or providers.RESPONSES)
     prov = providers.get(name)
+    if name in subscriptions.LABELS:
+        return subscriptions.problem(cfg)
     if name == providers.COPILOT:
         from freehand.runtime import copilot
         if not copilot.available():
@@ -407,7 +411,7 @@ def credentials_problem(cfg: dict[str, Any]) -> str | None:
         return None
     if name == providers.ANTHROPIC:
         return (f"No Anthropic API key. Save one with `freehand login anthropic`, or set {env}.\n"
-                "(Claude subscriptions cannot be used; Claude models need an API key.)")
+                "(For your Claude subscription instead, use `freehand --provider claude`.)")
     if mode == "chatgpt":
         return "Not signed in with ChatGPT. Run `freehand login`."
     return ("Not signed in. One of these sets Freehand up:\n"
@@ -526,6 +530,28 @@ def model_metadata(model: str, *, cache: dict[str, Any] | None = None) -> dict[s
     if window:
         metadata["context_window"] = window
     return modelmetadata.clean(metadata)
+
+
+def plan_route(name: str, model: str, cfg: dict[str, Any]) -> dict[str, Any]:
+    """Replace the whole connection, never carry a gateway, API key or model options across plans."""
+    provider = providers.RESPONSES if name == "chatgpt" else name
+    if name == "chatgpt":
+        if not auth.Store().has_login():
+            raise ValueError("Sign in with ChatGPT using /login first.")
+        settings = load_settings()
+        if not settings.get("gateway") and settings.get("provider", provider) == provider:
+            model = model or settings.get("model") or DEFAULT_MODEL
+    model = model or DEFAULT_MODELS[provider]
+    route = dict.fromkeys(PROVIDER_SETTINGS)
+    route.update(model=model, provider=provider, auth="chatgpt" if name == "chatgpt" else "auto",
+                 api_base=providers.get(provider).api_base, gateway=None, connection_id=None,
+                 model_defaults={}, reasoning_effort=cfg.get("reasoning_effort") or "high")
+    if provider in subscriptions.LABELS:
+        issue = subscriptions.problem(route)
+        if issue:
+            raise ValueError(issue)
+    route.update(model_changes(route, model))
+    return route
 
 
 def new_config(cwd: Path, *, interactive: bool, overrides: dict[str, Any] | None = None) -> dict[str, Any]:
