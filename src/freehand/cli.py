@@ -394,7 +394,7 @@ def cmd_status(args: argparse.Namespace) -> int:
     for name, label in subscriptions.LABELS.items():
         if shutil.which(subscriptions.BIN[name]):
             print(f"{label}: {subscriptions.BIN[name]} installed (sign-in checked before each call).")
-    selected = getattr(args, "provider", None)
+    selected = "codex (ChatGPT plan)" if getattr(args, "codex", False) else getattr(args, "provider", None)
     if selected:
         print(f"Selected provider: {selected}")
     label = "Saved default" if selected else "Provider of new sessions"
@@ -522,6 +522,9 @@ def cmd_check(args: argparse.Namespace) -> int:
     use_chatgpt = (prov_name == providers.RESPONSES
                    and str(cfg.get("api_base") or "").rstrip("/") == runtime.DEFAULT_CONFIG["api_base"].rstrip("/")
                    and bool(acct and acct.get("refresh_token")) and not overrides.get("api_key_env"))
+    if getattr(args, "codex", False) and not use_chatgpt:
+        print("Codex requires ChatGPT sign-in; no API request sent.", file=sys.stderr)
+        return 1
     if use_chatgpt:
         assert acct is not None
         print(f"Freehand {__version__} check: Sign in with ChatGPT as {acct.get('email') or acct['subject']}")
@@ -709,8 +712,8 @@ def first_message(argv: list[str], commands: set[str]) -> tuple[list[str], str |
     i = 0
     while i < len(argv):
         arg = argv[i]
-        if arg == "--":
-            return argv, None
+        if arg == "--" and i + 1 < len(argv):
+            return argv[:i], " ".join(argv[i + 1:])
         if arg.startswith("-"):
             i += 2 if arg in VALUE_OPTIONS else 1
             if arg == "--resume" and i < len(argv) and not argv[i].startswith("-") and argv[i] not in commands:
@@ -1304,10 +1307,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", dest="session_model", help="model for this session")
     parser.add_argument("--effort", dest="session_effort", choices=["none", "low", "medium", "high", "xhigh", "max"],
                         help="reasoning effort for this session, among those the model takes (none: thinking off)")
-    parser.add_argument("--provider", choices=list(providers.PROVIDERS),
+    parser.add_argument("--provider", choices=[*providers.PROVIDERS, "codex"],
                         help="the model API: OpenAI Responses (default; ChatGPT sign-in or OPENAI_API_KEY), Anthropic "
                              "(ANTHROPIC_API_KEY), Copilot (official SDK), or OpenAI-compatible Chat Completions "
-                             "(--api-base), or gemini, grok, claude (official subscription CLIs, no API keys)")
+                             "(--api-base), codex (ChatGPT plan only), or gemini, grok, claude (subscription CLIs)")
     parser.add_argument("--api-base", help="API base URL, e.g. https://openrouter.ai/api/v1 for --provider openai-chat")
     parser.add_argument("--api-key-env", help="environment variable that holds the API key")
     sub = parser.add_subparsers(dest="command")
@@ -1336,7 +1339,7 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=cmd_logout)
     sub.add_parser("status", help="show the sign-in and which API keys are there").set_defaults(func=cmd_status)
     p = sub.add_parser("models", help="list the models you can use, or sync pricing/context windows")
-    p.add_argument("--provider", default=argparse.SUPPRESS, choices=list(providers.PROVIDERS),
+    p.add_argument("--provider", default=argparse.SUPPRESS, choices=[*providers.PROVIDERS, "codex"],
                    help="default: the provider of new sessions")
     p.add_argument("--sync", action="store_true",
                    help="refresh models.json context windows and pricing from the model catalog (models.dev)")
@@ -1412,7 +1415,7 @@ def main(argv: list[str] | None = None) -> int:
         func=cmd_update)
     p = sub.add_parser("check", help="live check of a provider or sign-in with a tiny agent run")
     p.add_argument("service", nargs="?", choices=SERVICE_NAMES, help="service preset (e.g. gemini, deepseek)")
-    p.add_argument("--provider", default=argparse.SUPPRESS, choices=list(providers.PROVIDERS))
+    p.add_argument("--provider", default=argparse.SUPPRESS, choices=[*providers.PROVIDERS, "codex"])
     p.add_argument("--api-base", default=argparse.SUPPRESS, help="API base URL")
     p.add_argument("--api-key-env", default=argparse.SUPPRESS, help="environment variable holding the API key")
     p.add_argument("--model", help=f"model slug (default: preset model, or {CHECK_MODEL} on ChatGPT)")
@@ -1431,6 +1434,17 @@ def main(argv: list[str] | None = None) -> int:
     except session.SettingsError as exc:             # going on would mean the defaults, and writing over the file
         print(exc, file=sys.stderr)
         return 2
+    args.codex = args.provider == "codex"
+    if args.codex:
+        if args.api_base or args.api_key_env:
+            print("Codex uses your ChatGPT plan, not API options.", file=sys.stderr)
+            return 2
+        if args.command not in ("login", "logout", "status") and not auth.Store().has_login():
+            print("Codex needs a ChatGPT sign-in. Run `freehand login chatgpt`.", file=sys.stderr)
+            return 1
+        args.provider = providers.RESPONSES
+        if args.command in ("check", "models"):
+            args.api_base = providers.Responses.api_base
     if issue := subscription_args(args):
         print(issue, file=sys.stderr)
         return 2
@@ -1440,6 +1454,8 @@ def main(argv: list[str] | None = None) -> int:
     overrides = {k: v for k, v in (("model", args.session_model), ("reasoning_effort", args.session_effort),
                                     ("provider", args.provider), ("api_base", args.api_base),
                                     ("api_key_env", args.api_key_env)) if v}
+    if args.codex:
+        overrides = {**session.plan_route("chatgpt", args.session_model or "", session.load_settings()), **overrides}
     if args.provider == "openai-chat" and not (args.api_base and args.session_model):
         print("--provider openai-chat needs --api-base and --model (for example --api-base https://openrouter.ai/api/v1 "
               "--model <model id> --api-key-env OPENROUTER_API_KEY).", file=sys.stderr)

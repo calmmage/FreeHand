@@ -167,3 +167,26 @@ def test_launcher_status_distinguishes_selected_and_saved_providers(capsys):
     text = capsys.readouterr().out
     assert "Selected provider: anthropic" in text and "Saved default: openai-responses" in text
     assert session.load_settings()["provider"] == "openai-responses"
+
+
+def test_codex_launcher_rejects_key_fallback(monkeypatch):
+    monkeypatch.setattr(auth.Store, "has_login", lambda self: False)
+    monkeypatch.setenv("OPENAI_API_KEY", "not-used")
+    assert cli.main(["--provider", "codex", "-p", "stop"]) == 1
+    assert cli.main(["--provider", "codex", "--api-base", "https://example.invalid"]) == 2
+
+
+def test_codex_route_and_literal_message(monkeypatch, tmp_path):
+    monkeypatch.setattr(auth.Store, "has_login", lambda self: True)
+    session.write_settings({"provider": "anthropic", "model": "claude-opus-5-5", "auth": "api_key"})
+
+    def capture(cwd, args, overrides):
+        cfg = session.new_config(tmp_path, interactive=True, overrides=overrides)
+        assert cfg["auth"] == "chatgpt" and cfg["provider"] == providers.RESPONSES
+        assert cfg["api_base"] == providers.Responses.api_base
+        assert cfg["model"] == "gpt-6.3-astra"
+        assert args.first == "--sp claude"
+        return 0
+
+    monkeypatch.setattr(cli, "run_interactive", capture)
+    assert cli.main(["--provider", "codex", "--model", "gpt-6.3-astra", "--", "--sp claude"]) == 0

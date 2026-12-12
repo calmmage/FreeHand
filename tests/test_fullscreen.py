@@ -77,7 +77,10 @@ def test_small_terminal_setup_reaches_every_choice_and_shows_how_to_cancel(tmp_p
         term.wait_for("Set up Freehand")
         term.wait_for("esc cancel")
         term.send("\x1b[B" * 3)
-        term.wait_for("❯ Another service")
+        term.wait_for("❯ Other API keys")
+        for label in ("Continue with GitHub", "Use Gemini plan", "Use Grok plan", "Use Claude plan"):
+            term.send("\x1b[B\x0c")  # Repaint so the selected row is contiguous in the PTY stream.
+            term.wait_for("❯ " + label)
         term.send("\x1b")
         term.wait_for("Ask anything")
         term.send("\x04")

@@ -46,6 +46,7 @@ list back at any time.
 
 | In Freehand | Start from the shell | Sign in outside Freehand if needed |
 |---|---|---|
+| `/model chatgpt` | `freehand --provider codex` | `freehand login chatgpt` (ChatGPT plan only) |
 | `/model gemini` | `freehand --provider gemini` | `agy login` (Google Antigravity) |
 | `/model grok` | `freehand --provider grok` | `grok login` (grok.com) |
 | `/model claude` | `freehand --provider claude` | `claude auth login` (Claude subscription) |
